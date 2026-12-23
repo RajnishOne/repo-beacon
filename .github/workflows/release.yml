@@ -1,0 +1,188 @@
+name: "Release"
+
+# Tag-driven release: pushing a tag `vX.Y.Z` builds and publishes everything.
+# `workflow_dispatch` is only for re-running the release of an EXISTING tag.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to re-release (e.g. v1.2.3). Leave empty to use the ref selected above."
+        required: false
+        default: ''
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: "Verify tag matches package.json version"
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: "Resolve tag"
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            echo "::error::No tag given. Push a tag vX.Y.Z, or run this workflow manually with the 'tag' input set to an existing tag."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: "Checkout tag"
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: "Compare tag with package.json version"
+        id: resolve
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "::error::Tag '$TAG' does not match package.json version '$VERSION'. Expected tag 'v$VERSION'. Bump the version in package.json (or fix the tag) and try again."
+            exit 1
+          fi
+          echo "Tag $TAG matches package.json version $VERSION."
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: "Run Unit Tests"
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Checkout tag"
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+
+      - name: "Setup Node.js"
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: "Install dependencies"
+        run: npm ci
+
+      - name: "Run test suite"
+        run: npm test
+
+  docker:
+    name: "Build & Push Multi-Arch Image"
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: "Checkout tag"
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+
+      - name: "Set up QEMU for multi-arch build"
+        uses: docker/setup-qemu-action@v3
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v3
+
+      - name: "Log in to GitHub Container Registry (GHCR)"
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Extract Docker metadata (tags, labels)"
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }}
+            type=sha,format=short
+
+      - name: "Build and push Docker image"
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    name: "Create GitHub Release"
+    needs: [version, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: "Checkout tag"
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+
+      - name: "Extract CHANGELOG section (if any)"
+        id: changelog
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          BODY_FILE="$RUNNER_TEMP/release-body.md"
+          : > "$BODY_FILE"
+          if [ -f CHANGELOG.md ]; then
+            # Matches headings like "## 1.2.3", "## v1.2.3", "## [1.2.3] - 2026-01-01".
+            awk -v ver="$VERSION" '
+              /^## / {
+                if (found) exit
+                h = $0
+                sub(/^## +/, "", h); sub(/^\[/, "", h); sub(/^v/, "", h)
+                split(h, parts, /[] \t]/)
+                if (parts[1] == ver) { found = 1; next }
+              }
+              found { print }
+            ' CHANGELOG.md > "$BODY_FILE"
+          fi
+          if [ -s "$BODY_FILE" ] && grep -q '[^[:space:]]' "$BODY_FILE"; then
+            echo "Using CHANGELOG.md section for $VERSION as release body."
+          else
+            echo "No CHANGELOG.md section for $VERSION; using generated notes only."
+          fi
+          {
+            echo ""
+            echo "### Docker image"
+            echo ""
+            echo '```sh'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION"
+            echo '```'
+          } >> "$BODY_FILE"
+          echo "body_path=$BODY_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: "Create or update GitHub Release"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          body_path: ${{ steps.changelog.outputs.body_path }}
+          generate_release_notes: true
